@@ -11,7 +11,7 @@ import aiohttp
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from ..app_profile import SMART_LIFE, AppProfile
-from ..const import DEFAULT_DEVICE_FINGERPRINT, DEFAULT_REGION
+from ..const import DEFAULT_DEVICE_FINGERPRINT, DEFAULT_REGION, LOGGER
 from ..crypto import md5_hex
 from ..exceptions import (
     TuyaIpcP2pAuthenticationError,
@@ -24,6 +24,7 @@ from ..json_types import (
     JsonObject,
     JsonValue,
     dump_json,
+    optional_object,
     optional_str,
     parse_json_object,
     require_str,
@@ -42,6 +43,8 @@ _LOGIN_API = "smartlife.m.user.email.password.login"
 _RTC_CONFIG_API = "m.ipc.v4.rtc.config.get"
 _HOME_LIST_API = "tuya.m.location.list"
 _DEVICE_LIST_API = "tuya.m.my.group.device.list"
+_SHARED_DEVICE_LIST_API = "tuya.m.my.shared.device.list"
+_PUBLISH_DATA_POINTS_API = "tuya.m.device.dp.publish"
 
 
 def _encrypt_password(modulus_decimal: str, exponent: str, password_md5: str) -> str:
@@ -321,22 +324,58 @@ class GatewayClient:
         return StreamConfig.from_json(result, device_id, local_key)
 
     async def async_list_devices(self, session: AccountSession) -> list[TuyaDevice]:
-        """Return every device on the account, across all of its homes."""
+        """
+        Return every device the account can use.
+
+        That is the devices in its own homes plus the ones another account
+        shared with it, which live outside any home.
+        """
         homes = await self._async_call_object_list(_HOME_LIST_API, "2.1", {}, session)
-        devices: list[TuyaDevice] = []
-        seen: set[str] = set()
+        raw_devices: list[JsonObject] = []
         for home in homes:
             group_id = home.get("gid")
             if not isinstance(group_id, int):
                 continue
-            for raw in await self._async_call_object_list(
+            raw_devices += await self._async_call_object_list(
                 _DEVICE_LIST_API, "1.0", {}, session, {"gid": str(group_id)}
-            ):
-                device = _parse_device(raw)
-                if device and device.device_id not in seen:
-                    seen.add(device.device_id)
-                    devices.append(device)
+            )
+        try:
+            raw_devices += await self._async_call_object_list(
+                _SHARED_DEVICE_LIST_API, "1.0", {}, session
+            )
+        except TuyaIpcP2pError as exception:
+            LOGGER.debug("Failed to list shared devices: %s", exception)
+        devices: list[TuyaDevice] = []
+        seen: set[str] = set()
+        for raw in raw_devices:
+            device = _parse_device(raw)
+            if device and device.device_id not in seen:
+                seen.add(device.device_id)
+                devices.append(device)
         return devices
+
+    async def async_publish_data_points(
+        self, session: AccountSession, device_id: str, data_points: dict[str, JsonValue]
+    ) -> None:
+        """
+        Ask the cloud to set data points on a device.
+
+        The cloud relays the values to the device, which applies them and
+        reports its new state back; the device list shows that state a moment
+        later. Values have to be in the type the device's schema gives the
+        data point — an enum is a string, not a number. The call works for a
+        device that another account shared with this one.
+        """
+        await self.async_call(
+            _PUBLISH_DATA_POINTS_API,
+            "1.0",
+            {
+                "devId": device_id,
+                "gwId": device_id,
+                "dps": dump_json(data_points).decode(),
+            },
+            session,
+        )
 
     async def async_discover_cameras(self, session: AccountSession) -> list[TuyaDevice]:
         """
@@ -372,4 +411,16 @@ def _parse_device(raw: JsonObject) -> TuyaDevice | None:
         local_key=local_key,
         product_id=optional_str(raw, "productId"),
         online=raw.get("isOnline") is not False,
+        firmware_version=_firmware_version(raw),
+        data_points=dict(optional_object(raw, "dps") or {}),
     )
+
+
+def _firmware_version(raw: JsonObject) -> str | None:
+    """Read the firmware version of the main module, falling back to the MCU's."""
+    modules = optional_object(raw, "moduleMap") or {}
+    for name in ("wifi", "mcu"):
+        version = optional_str(optional_object(modules, name) or {}, "verSw")
+        if version:
+            return version
+    return None

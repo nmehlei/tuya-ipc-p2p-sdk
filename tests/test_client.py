@@ -47,6 +47,10 @@ class FakeGateway:
         self._maybe_expire()
         return [CAMERA]
 
+    async def async_publish_data_points(self, session, device_id, data_points):
+        self._maybe_expire()
+        self.published = (device_id, data_points)
+
     def mqtt_identity(self, session):
         return "identity"
 
@@ -149,3 +153,12 @@ async def test_momcozy_client_delegates_login_into_the_momcozy_gateway(monkeypat
     assert await client.async_login() == ACCOUNT
     assert gateway.uid_login == ("49", "oem-uid", "delegated-token")
     assert built_profile is MOMCOZY
+
+
+async def test_setting_data_points_publishes_them_and_survives_an_expired_session(client):
+    built, gateway = client
+    await built.async_account()
+    gateway.expire_once = True
+    await built.async_set_data_points("exampledevice000000001", {"104": True})
+    assert gateway.published == ("exampledevice000000001", {"104": True})
+    assert gateway.logins == 2

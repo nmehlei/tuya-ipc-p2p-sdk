@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
     import aiohttp
 
+    from .json_types import JsonValue
     from .models import AccountSession, MqttIdentity, StreamConfig, TuyaDevice
 
 
@@ -98,6 +99,19 @@ class TuyaIpcP2pClient:
     async def async_list_devices(self) -> list[TuyaDevice]:
         """Return every device on the account, across all of its homes."""
         return await self._async_with_session(self._gateway.async_list_devices)
+
+    async def async_set_data_points(
+        self, device_id: str, data_points: dict[str, JsonValue]
+    ) -> None:
+        """
+        Change settings of a device, by data point id.
+
+        The values go through the cloud and need no session with the device,
+        so this works while the vendor app is connected to it.
+        """
+        await self._async_with_session(
+            lambda session: self._gateway.async_publish_data_points(session, device_id, data_points)
+        )
 
     async def async_discover_cameras(self) -> list[TuyaDevice]:
         """

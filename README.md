@@ -114,6 +114,16 @@ async with MomcozyIpcP2pClient(
 
 Listing devices does not open a video session. Starting a `CameraStream` does.
 
+Each listed `TuyaDevice` also carries what the cloud last knew of the device:
+`firmware_version`, and `data_points`, the device's state keyed by data point
+id (settings, sensors, the latest event). What an id means is defined by the
+product's schema, which the SDK does not interpret.
+
+`client.async_set_data_points(device_id, {"104": False})` asks the cloud to
+change settings. Values must be in the schema's type for the data point (an
+enum is a string). It needs no session with the device, and it works for a
+device shared with the account.
+
 `async_frames()` starts with the most recent frame and then yields every new
 one. Several consumers can read it at once; each gets its own shallow queue, so
 a slow reader skips ahead rather than falling behind.
