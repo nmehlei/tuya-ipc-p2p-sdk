@@ -10,8 +10,12 @@ conversation, sends the first frames, and tears the session down with
 
 So this agent takes the controlled role: it binds a socket, publishes its host
 candidate and answers the device's binding requests. It never sends checks of
-its own. Media rides the relay, so no candidate pair has to be nominated for
-video to flow.
+its own.
+
+Once its checks succeed, a device on the same network sends its media straight
+to this socket as well as through the relay — and paces itself on the
+acknowledgements it gets back the same way. So everything on the socket that is
+not STUN is handed to the session, which can answer on it through ``send``.
 """
 
 from __future__ import annotations
@@ -27,6 +31,8 @@ from ..crypto import hmac_sha1
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+type DatagramAddress = tuple[str | bytes, int]
 
 _STUN_MAGIC_COOKIE = 0x2112A442
 _BINDING_REQUEST = 0x0001
@@ -126,6 +132,19 @@ class IceResponder(asyncio.DatagramProtocol):
         self._local_password = local_password
         self._on_candidate = on_candidate
         self._transport: asyncio.DatagramTransport | None = None
+        self._datagram_handler: Callable[[bytes, DatagramAddress], None] | None = None
+
+    def set_datagram_handler(
+        self, handler: Callable[[bytes, DatagramAddress], None] | None
+    ) -> None:
+        """Install the callback that receives every datagram that is not STUN."""
+        self._datagram_handler = handler
+
+    def send(self, data: bytes, addr: DatagramAddress) -> None:
+        """Send one datagram from the socket the device's checks reached."""
+        transport = self._transport
+        if transport is not None:
+            transport.sendto(data, addr)
 
     async def async_gather(self) -> None:
         """Bind the socket and publish the host candidate it listens on."""
@@ -138,14 +157,20 @@ class IceResponder(asyncio.DatagramProtocol):
         port = transport.get_extra_info("sockname")[1]
         self._on_candidate(candidate_line(local_address(), int(port)))
 
-    def datagram_received(self, data: bytes, addr: tuple[str | bytes, int]) -> None:
-        """Answer one binding request; anything else is ignored."""
+    def datagram_received(self, data: bytes, addr: DatagramAddress) -> None:
+        """Answer a binding request and pass on whatever is not STUN."""
         transport = self._transport
-        if transport is None or len(data) < _STUN_HEADER_LENGTH:
+        if transport is None:
+            return
+        if (
+            len(data) < _STUN_HEADER_LENGTH
+            or int.from_bytes(data[4:8], "big") != _STUN_MAGIC_COOKIE
+        ):
+            handler = self._datagram_handler
+            if handler is not None:
+                handler(data, addr)
             return
         if int.from_bytes(data[0:2], "big") != _BINDING_REQUEST:
-            return
-        if int.from_bytes(data[4:8], "big") != _STUN_MAGIC_COOKIE:
             return
         host, port = addr[0], addr[1]
         address = host.decode() if isinstance(host, bytes) else host
@@ -162,6 +187,7 @@ class IceResponder(asyncio.DatagramProtocol):
         """Release the socket."""
         transport = self._transport
         self._transport = None
+        self._datagram_handler = None
         if transport is not None:
             with contextlib.suppress(Exception):
                 transport.close()

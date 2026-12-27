@@ -26,14 +26,16 @@ from .signaling import (
     relay_candidate_frame,
     relay_offer_frame,
 )
-from .transport import IceResponder, RelaySession
+from .transport import VIDEO_CONVERSATION, IceResponder, RelaySession
+from .video_depacketizer import VideoDepacketizer
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from .json_types import JsonValue
-    from .models import MqttIdentity, RelayToken, StreamConfig
+    from .models import MqttIdentity, RelayToken, StreamConfig, VideoFrame
     from .signaling import SdpOffer
+    from .transport.ice_responder import DatagramAddress
 
 _ANSWER_TIMEOUT_SECONDS = 20.0
 _VIDEO_TIMEOUT_SECONDS = 20.0
@@ -58,14 +60,22 @@ class StreamSession:
         identity: MqttIdentity,
         uid: str,
         on_frame: Callable[[bytes], None],
+        on_video: Callable[[VideoFrame], None] | None = None,
     ) -> None:
-        """Bind the session to one config and the callback its frames go to."""
+        """
+        Bind the session to one config and the callbacks its frames go to.
+
+        A camera sends either JPEG images, which go to ``on_frame``, or an
+        H.264/H.265 stream, whose access units go to ``on_video``.
+        """
         loop = asyncio.get_running_loop()
         self._config = config
         self._identity = identity
         self._uid = uid
         self._on_frame = on_frame
+        self._on_video = on_video
         self._reassembler = JpegReassembler()
+        self._depacketizer = VideoDepacketizer()
         self._candidates: list[str] = []
         self._candidate_tasks: set[asyncio.Task[None]] = set()
         self._moto: MotoClient | None = None
@@ -79,7 +89,7 @@ class StreamSession:
 
     @property
     def frame_count(self) -> int:
-        """How many whole JPEG frames this session has delivered."""
+        """How many whole frames, JPEG or video, this session has delivered."""
         return self._frames
 
     async def async_start(self) -> None:
@@ -114,11 +124,11 @@ class StreamSession:
 
         self._relay = await self._async_dial_relay(token, offer.aes_key)
         self._relay.set_close_handler(self._on_relay_closed)
+        self._relay.set_message_handler(VIDEO_CONVERSATION, self._on_media_record)
         self._tunnel_signaling(offer, trace_id, token)
         self._send_channel_zero(offer.aes_key, answer.aes_key)
 
-        video = await self._relay.async_wait_for_video(_VIDEO_TIMEOUT_SECONDS)
-        video.set_message_handler(self._on_media_record)
+        await self._relay.async_wait_for_video(_VIDEO_TIMEOUT_SECONDS)
         LOGGER.debug("The video conversation is up")
 
     async def _async_connect_signaling(self, session_id: str) -> None:
@@ -156,7 +166,16 @@ class StreamSession:
     async def _async_gather_candidates(self, ice_password: str) -> None:
         """Bind the ICE socket and trickle the host candidate it listens on."""
         self._ice = IceResponder(ice_password, self._on_local_candidate)
+        self._ice.set_datagram_handler(self._on_direct_datagram)
         await self._ice.async_gather()
+
+    def _on_direct_datagram(self, datagram: bytes, addr: DatagramAddress) -> None:
+        """Route a datagram the device sent straight to the ICE socket."""
+        relay = self._relay
+        ice = self._ice
+        if relay is None or ice is None:
+            return
+        relay.input_direct(datagram, lambda reply: ice.send(reply, addr))
 
     async def _async_await_answer(self) -> SdpAnswer:
         """Wait for the device's answer, or fail the session."""
@@ -275,6 +294,18 @@ class StreamSession:
             if self._frames == 1:
                 LOGGER.debug("First JPEG frame (%s bytes)", len(frame))
             self._on_frame(frame)
+        for video_frame in self._depacketizer.push(plaintext):
+            self._frames += 1
+            if self._frames == 1:
+                LOGGER.debug(
+                    "First %s frame (%sx%s, %s bytes)",
+                    video_frame.codec,
+                    video_frame.width,
+                    video_frame.height,
+                    len(video_frame.data),
+                )
+            if self._on_video is not None:
+                self._on_video(video_frame)
 
     def _on_answer(self, sdp: str) -> None:
         """Resolve the answer the start sequence is waiting on."""

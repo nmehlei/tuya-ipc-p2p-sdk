@@ -1,4 +1,13 @@
-"""A multi-conversation KCP media session over one relay connection."""
+"""
+A multi-conversation KCP media session over one relay connection.
+
+The relay is the path every session has. A device that reaches the client
+directly sends the same segments over that path too, tagged the same way, and
+then expects its acknowledgements there: left unanswered it retransmits, its
+send window fills, and the relay copy slows to a trickle. So a segment that
+arrives on the direct path is routed like any other, and whatever the
+conversation answers goes back the way the segment came.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +21,7 @@ from ..exceptions import TuyaIpcP2pSessionError
 from .kcp_conversation import KcpConversation
 from .kcp_segment import CMD_PUSH, build_segment, parse_segment
 from .relay_connection import RelayConnection
+from .relay_framing import MEDIA_TAG_LENGTH, media_tag
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -53,7 +63,11 @@ class RelaySession:
     ) -> None:
         """Describe the relay rendezvous this session runs over."""
         self._connection = RelayConnection(token, signer, device_id, uid, media_key)
+        self._media_key = media_key
         self._conversations: dict[int, KcpConversation] = {}
+        self._handlers: dict[int, Callable[[bytes], None]] = {}
+        self._direct_reply: Callable[[bytes], None] | None = None
+        self._direct_segments = 0
         self._signaling_sequence = 0
         self._closed = False
         self._video_ready: asyncio.Future[KcpConversation] = (
@@ -77,9 +91,59 @@ class RelaySession:
         existing = self._conversations.get(conversation_id)
         if existing is not None:
             return existing
-        created = KcpConversation(conversation_id, self._connection.write_segment)
+        created = KcpConversation(conversation_id, self._transmit)
+        created.set_message_handler(self._handlers.get(conversation_id))
         self._conversations[conversation_id] = created
         return created
+
+    def set_message_handler(self, conversation_id: int, handler: Callable[[bytes], None]) -> None:
+        """
+        Install a conversation's message handler before the device opens it.
+
+        The first messages of the video conversation are the stream's parameter
+        sets, and they arrive with the segment that opens it — a handler
+        installed once the conversation is known to exist has already missed
+        them.
+        """
+        self._handlers[conversation_id] = handler
+        existing = self._conversations.get(conversation_id)
+        if existing is not None:
+            existing.set_message_handler(handler)
+
+    @property
+    def direct_segment_count(self) -> int:
+        """How many segments have arrived on the direct path."""
+        return self._direct_segments
+
+    def _transmit(self, segment: bytes) -> None:
+        """Send one segment back on the path the segment being handled came in on."""
+        reply = self._direct_reply
+        if reply is None:
+            self._connection.write_segment(segment)
+        else:
+            reply(segment + media_tag(self._media_key, segment))
+
+    def input_direct(self, datagram: bytes, reply: Callable[[bytes], None]) -> None:
+        """
+        Route one datagram the device sent straight to the client.
+
+        A datagram is a KCP segment followed by the tag a relay media frame
+        carries. One whose tag does not verify is dropped: the socket is open
+        to the network, the tag is what ties a datagram to this session.
+        """
+        if self._closed or len(datagram) <= MEDIA_TAG_LENGTH:
+            return
+        segment = datagram[:-MEDIA_TAG_LENGTH]
+        if datagram[-MEDIA_TAG_LENGTH:] != media_tag(self._media_key, segment):
+            return
+        if not self._direct_segments:
+            LOGGER.debug("The device is sending on the direct path")
+        self._direct_segments += 1
+        self._direct_reply = reply
+        try:
+            self._route(segment)
+        finally:
+            self._direct_reply = None
 
     def _route(self, raw: bytes) -> None:
         """Hand one inbound segment to the conversation it belongs to."""

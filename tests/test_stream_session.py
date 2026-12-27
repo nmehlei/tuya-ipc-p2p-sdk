@@ -5,13 +5,15 @@ import pytest
 import fake_mqtt
 from fake_relay import MEDIA_KEY, FakeRelay
 from test_media import jpeg, media_packet, record
+from test_video_depacketizer import h265_frame, h265_key_frame
 from tuya_ipc_p2p_sdk.crypto import aes_ecb_encrypt, encrypt_record
 from tuya_ipc_p2p_sdk.exceptions import TuyaIpcP2pDeviceBusyError, TuyaIpcP2pSessionError
 from tuya_ipc_p2p_sdk.json_types import dump_json
 from tuya_ipc_p2p_sdk.models import MqttIdentity, StreamConfig
 from tuya_ipc_p2p_sdk.signaling.envelope import encode_frame
 from tuya_ipc_p2p_sdk.stream_session import StreamSession
-from tuya_ipc_p2p_sdk.transport.kcp_segment import CMD_PUSH, build_segment
+from tuya_ipc_p2p_sdk.transport.kcp_segment import CMD_PUSH, build_segment, parse_segment
+from tuya_ipc_p2p_sdk.transport.relay_framing import MEDIA_TAG_LENGTH, media_tag
 
 DEVICE_ID = "exampledevice000000001"
 UID = "exampleuid0000000001"
@@ -238,4 +240,108 @@ async def test_the_start_burst_reaches_the_device(broker, relay):
         if (segment := parse_segment(raw)) is not None and segment.conversation == 0
     ]
     assert len(control) == 7
+    await session.async_close()
+
+
+async def start_session(session: StreamSession, broker, relay) -> asyncio.Task[None]:
+    start = asyncio.create_task(session.async_start())
+    await wait_for(lambda: broker.instances and len(broker.instances[-1].published) >= 2)
+    broker.instances[-1].deliver(signaling_payload("answer", {"sdp": ANSWER_SDP}))
+    await wait_for(lambda: relay.handshaken.is_set())
+    return start
+
+
+def video_segments() -> list[bytes]:
+    """One key frame and the frame after it, one encrypted record per segment."""
+    return [
+        build_segment(1, CMD_PUSH, 0, 512, 0, index, 0, encrypt_record(ANSWER_KEY, message))
+        for index, message in enumerate([*h265_key_frame(), h265_frame(3600)])
+    ]
+
+
+async def test_a_session_streams_video_from_the_segment_that_opens_the_conversation(broker, relay):
+    images: list[bytes] = []
+    frames = []
+    session = StreamSession(stream_config(relay.port), IDENTITY, UID, images.append, frames.append)
+    start = await start_session(session, broker, relay)
+    for segment in video_segments():
+        relay.send_segment(segment)
+    await start
+
+    await wait_for(lambda: len(frames) == 2)
+    assert [frame.keyframe for frame in frames] == [True, False]
+    assert frames[0].codec == "h265"
+    assert (frames[0].width, frames[0].height) == (1920, 1080)
+    assert images == []
+    assert session.frame_count == 2
+    await session.async_close()
+
+
+async def test_video_is_counted_even_when_nothing_listens_for_it(broker, relay):
+    session = StreamSession(stream_config(relay.port), IDENTITY, UID, lambda _frame: None)
+    start = await start_session(session, broker, relay)
+    for segment in video_segments():
+        relay.send_segment(segment)
+    await start
+    await wait_for(lambda: session.frame_count == 2)
+    await session.async_close()
+
+
+class FakeIceResponder:
+    """Stands in for the ICE socket; the test plays the device on the direct path."""
+
+    instances: list["FakeIceResponder"] = []
+
+    def __init__(self, password, on_candidate):
+        self.handler = None
+        self.sent: list[tuple[bytes, tuple[str, int]]] = []
+        FakeIceResponder.instances.append(self)
+
+    def set_datagram_handler(self, handler) -> None:
+        self.handler = handler
+
+    async def async_gather(self) -> None:
+        return None
+
+    def send(self, data: bytes, addr: tuple[str, int]) -> None:
+        self.sent.append((data, addr))
+
+    def close(self) -> None:
+        self.handler = None
+
+
+async def test_video_on_the_direct_path_is_delivered_and_acknowledged_there(
+    broker, relay, monkeypatch
+):
+    FakeIceResponder.instances = []
+    monkeypatch.setattr("tuya_ipc_p2p_sdk.stream_session.IceResponder", FakeIceResponder)
+    frames = []
+    session = StreamSession(
+        stream_config(relay.port), IDENTITY, UID, lambda _frame: None, frames.append
+    )
+    ice_ready = asyncio.create_task(wait_for(lambda: FakeIceResponder.instances))
+    start = asyncio.create_task(session.async_start())
+    await ice_ready
+    ice = FakeIceResponder.instances[0]
+    device = ("192.0.2.10", 40000)
+
+    segments = video_segments()
+    ice.handler(segments[0] + media_tag(MEDIA_KEY, segments[0]), device)
+    assert ice.sent == []
+
+    await wait_for(lambda: broker.instances and len(broker.instances[-1].published) >= 2)
+    broker.instances[-1].deliver(signaling_payload("answer", {"sdp": ANSWER_SDP}))
+    await wait_for(lambda: relay.handshaken.is_set())
+    await asyncio.sleep(0.05)
+    for segment in segments:
+        ice.handler(segment + media_tag(MEDIA_KEY, segment), device)
+    await start
+
+    await wait_for(lambda: len(frames) == 2)
+    assert ice.sent
+    for reply, addr in ice.sent:
+        assert addr == device
+        acknowledgement = reply[:-MEDIA_TAG_LENGTH]
+        assert reply[-MEDIA_TAG_LENGTH:] == media_tag(MEDIA_KEY, acknowledgement)
+        assert parse_segment(acknowledgement) is not None
     await session.async_close()

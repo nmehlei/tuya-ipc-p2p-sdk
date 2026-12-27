@@ -43,7 +43,9 @@ answer.
 | Motion derived from frame sizes | ✅ |
 | Audio (conversation 2) | ⚠️ received and discarded |
 | The channel-0 control surface | ⚠️ decoded but not exposed |
-| H264 cameras | ❌ untested — validated against MJPEG hardware only |
+| H.265 video (RTP-framed, RFC 7798), handed over as Annex-B access units | ✅ BM04, 1080p |
+| H.264 video (RTP-framed, RFC 6184) | ⚠️ implemented, not exercised against hardware |
+| The direct path a device on the same network opens | ✅ received and acknowledged |
 | Regions | ⚠️ Smart Life `us` and Momcozy `eu` exercised live |
 | Public API stability | ❌ breaking changes still happen across `0.x` |
 
@@ -118,6 +120,19 @@ Listing devices does not open a video session. Starting a `CameraStream` does.
 one. Several consumers can read it at once; each gets its own shallow queue, so
 a slow reader skips ahead rather than falling behind.
 
+A camera that encodes H.264 or H.265 produces no JPEG images, so
+`async_frames()` and `last_frame` stay empty for it. Its stream is read through
+`async_video_frames()`, which yields `VideoFrame` access units in Annex-B —
+starting at the most recent key frame, so a decoder can begin at once — and
+ends when the session does. `last_keyframe` holds the latest frame that decodes
+on its own, which is what a still image is cut from. The SDK does not decode
+video; motion is estimated for cameras that send JPEG images only.
+
+```python
+async for frame in stream.async_video_frames():
+    print(frame.codec, len(frame.data), "key" if frame.keyframe else "")
+```
+
 Runnable scripts live in [`examples/`](./examples).
 
 ## Cameras serve one client at a time
@@ -165,8 +180,11 @@ The native P2P path is WebRTC-shaped signaling with a custom media transport:
    0, video on 1, audio on 2 — each frame authenticated by a per-frame HMAC
    tag.
 4. **Media.** After a channel-0 authentication the camera starts sending. The
-   records are AES-128-CBC, and the video conversation reassembles into JPEG
-   frames by chunk offset.
+   records are AES-128-CBC. A camera that sends JPEG images has them
+   reassembled by chunk offset; one that encodes H.264 or H.265 sends a stream
+   of RTP packets, each behind a small header, which are reassembled into
+   access units. The stream's parameter sets are the first thing on the video
+   conversation, ahead of the first key frame.
 
 **The ICE role matters.** The device runs its connectivity checks as the
 *controlling* agent even though the client is the offerer, and it waits for that
@@ -174,8 +192,16 @@ negotiation to conclude before committing media. A client that also claims the
 controlling role produces a role conflict the device never resolves: it sends
 the first frames and then tears the session down with `close_reason=6` seconds
 later. This SDK answers the checks as the *controlled* agent, which keeps
-sessions up indefinitely. Media itself rides the relay, so no candidate pair has
-to be nominated for video to flow.
+sessions up indefinitely. Media rides the relay, so no candidate pair has to be
+nominated for video to flow.
+
+**The direct path matters too.** Once its checks succeed, a device on the same
+network also sends every media segment straight to the client's ICE socket — the
+KCP segment followed by the same HMAC tag a relay frame carries — and paces
+itself on the acknowledgements it gets back there. Left unanswered it
+retransmits until its send window is full, and the relay copy slows to a few
+frames in tens of seconds. So the SDK routes those datagrams into the same KCP
+conversations and answers each on the path it arrived on.
 
 The byte-level protocol reference lives in the companion Go client,
 [`tuya-ipc-p2p`](https://github.com/roquerodrigo/tuya-ipc-p2p) (`PROTOCOL.md`).
@@ -218,6 +244,8 @@ src/tuya_ipc_p2p_sdk/
 ├── control.py           channel-0 auth and the start burst
 ├── media.py             channel-1 packet extraction
 ├── jpeg_reassembler.py  JPEG frames rebuilt by chunk offset
+├── rtp_media.py         the RTP-framed messages of H.264/H.265 cameras
+├── video_depacketizer.py  access units rebuilt from RTP payloads
 ├── crypto.py            AES-CBC records, the AES-ECB envelope, PKCS#7
 ├── json_types.py        the JSON boundary and its accessors
 ├── gateway/             request signing, encrypted bodies, login, config fetch

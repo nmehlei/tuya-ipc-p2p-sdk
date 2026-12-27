@@ -63,6 +63,13 @@ session to rediscover:
 - **Service every conversation the device opens.** An unserviced one stalls the
   device's sender for the whole session, which stops the video too — including
   the audio conversation nothing reads.
+- **Acknowledge a segment on the path it arrived on.** A device on the same
+  network sends its media to the ICE socket as well as through the relay, and
+  paces itself on the acknowledgements it gets back there. Unanswered, it
+  retransmits until its send window is full and the video slows to a trickle.
+- **Install the video handler before the conversation opens.** A camera that
+  encodes H.264 or H.265 sends its parameter sets with the segment that opens
+  the conversation; without them no frame after decodes.
 - **The signaling tunnel is fire-and-forget.** The device never acknowledges
   conversation `0x010000f3`, so its segments are hand-built and sent exactly
   once. A retransmitting sender replays the offer, and a replayed offer stops

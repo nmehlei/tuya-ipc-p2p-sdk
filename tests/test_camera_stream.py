@@ -4,7 +4,7 @@ import pytest
 
 from tuya_ipc_p2p_sdk.camera_stream import CameraStream
 from tuya_ipc_p2p_sdk.exceptions import TuyaIpcP2pDeviceBusyError, TuyaIpcP2pSessionError
-from tuya_ipc_p2p_sdk.models import MqttIdentity
+from tuya_ipc_p2p_sdk.models import MqttIdentity, VideoFrame
 
 IDENTITY = MqttIdentity("m1-us.lifeaiot.com", 8883, "client-id", "username", "password")
 
@@ -16,11 +16,12 @@ class FakeStreamSession:
     fail_on_start = 0
     refuse_as_busy = False
 
-    def __init__(self, config, identity, uid, on_frame):
+    def __init__(self, config, identity, uid, on_frame, on_video=None):
         self.config = config
         self.identity = identity
         self.uid = uid
         self.on_frame = on_frame
+        self.on_video = on_video
         self.frame_count = 0
         self.closed = False
         self._ended: asyncio.Future[str] = asyncio.get_running_loop().create_future()
@@ -36,6 +37,10 @@ class FakeStreamSession:
     def emit(self, frame: bytes) -> None:
         self.frame_count += 1
         self.on_frame(frame)
+
+    def emit_video(self, frame: VideoFrame) -> None:
+        self.frame_count += 1
+        self.on_video(frame)
 
     async def async_wait_closed(self) -> str:
         return await asyncio.shield(self._ended)
@@ -332,3 +337,124 @@ async def test_a_refusal_that_is_not_busy_does_not_count_towards_the_limit(sessi
     await stream.async_stop()
 
     assert stream.needs_power_cycle is False
+
+
+def video_frame(index: int, *, keyframe: bool = False, size: int = 8) -> VideoFrame:
+    return VideoFrame(
+        codec="h265",
+        data=bytes([index % 256]) * size,
+        keyframe=keyframe,
+        timestamp_ms=1_700_000_000_000 + index * 40,
+        width=1920,
+        height=1080,
+        fps=25,
+    )
+
+
+async def test_a_video_stream_is_published_and_its_key_frame_kept(sessions):
+    stream = build_stream()
+    listener_calls: list[int] = []
+    stream.add_state_listener(lambda: listener_calls.append(1))
+    await stream.async_start()
+    await wait_for(lambda: sessions.instances)
+    assert stream.last_keyframe is None
+    assert stream.video_codec is None
+
+    key = video_frame(0, keyframe=True)
+    sessions.instances[0].emit_video(key)
+    assert stream.last_keyframe is key
+    assert stream.video_codec == "h265"
+    assert stream.last_frame is None
+    assert stream.streaming is True
+    assert listener_calls
+    assert await stream.async_wait_for_frame(1) is None
+    await stream.async_close()
+
+
+async def test_a_video_subscriber_starts_at_the_last_key_frame(sessions):
+    stream = build_stream()
+    await stream.async_start()
+    await wait_for(lambda: sessions.instances)
+    session = sessions.instances[0]
+    session.emit_video(video_frame(0))
+    session.emit_video(video_frame(1, keyframe=True))
+    session.emit_video(video_frame(2))
+    session.emit_video(video_frame(3, keyframe=True))
+    session.emit_video(video_frame(4))
+
+    received: list[VideoFrame] = []
+
+    async def consume() -> None:
+        async for frame in stream.async_video_frames():
+            received.append(frame)
+            if len(received) == 3:
+                return
+
+    consumer = asyncio.create_task(consume())
+    await wait_for(lambda: stream.viewer_count == 1)
+    session.emit_video(video_frame(5))
+    await asyncio.wait_for(consumer, 3)
+    assert [frame.data[0] for frame in received] == [3, 4, 5]
+    await stream.async_close()
+
+
+async def test_a_video_subscriber_is_released_when_the_session_ends(sessions):
+    stream = build_stream(retry_min_seconds=0.01, session_cooldown_seconds=0.0)
+    await stream.async_start()
+    await wait_for(lambda: sessions.instances)
+    sessions.instances[0].emit_video(video_frame(0, keyframe=True))
+
+    received: list[VideoFrame] = []
+
+    async def consume() -> None:
+        async for frame in stream.async_video_frames():
+            received.append(frame)  # noqa: PERF401 -- the test watches it fill
+
+    consumer = asyncio.create_task(consume())
+    await wait_for(lambda: len(received) == 1)
+    await sessions.instances[0].async_close()
+    await asyncio.wait_for(consumer, 3)
+    assert stream.last_keyframe is None
+    await stream.async_close()
+
+
+async def test_a_video_subscriber_that_falls_behind_resumes_at_a_key_frame(sessions, monkeypatch):
+    monkeypatch.setattr("tuya_ipc_p2p_sdk.camera_stream._VIDEO_SUBSCRIBER_QUEUE_SIZE", 2)
+    stream = build_stream()
+    await stream.async_start()
+    await wait_for(lambda: sessions.instances)
+    session = sessions.instances[0]
+    session.emit_video(video_frame(0, keyframe=True))
+
+    iterator = stream.async_video_frames()
+    assert (await anext(iterator)).data[0] == 0
+    for index in range(1, 5):
+        session.emit_video(video_frame(index))
+    session.emit_video(video_frame(5, keyframe=True))
+    session.emit_video(video_frame(6))
+    assert (await anext(iterator)).data[0] == 5
+    assert (await anext(iterator)).data[0] == 6
+    await iterator.aclose()
+    await stream.async_close()
+
+
+async def test_a_backlog_too_long_to_replay_is_dropped(sessions, monkeypatch):
+    monkeypatch.setattr("tuya_ipc_p2p_sdk.camera_stream._VIDEO_BACKLOG_FRAMES", 2)
+    stream = build_stream()
+    await stream.async_start()
+    await wait_for(lambda: sessions.instances)
+    session = sessions.instances[0]
+    session.emit_video(video_frame(0, keyframe=True))
+    for index in range(1, 4):
+        session.emit_video(video_frame(index))
+
+    iterator = stream.async_video_frames()
+    pending = asyncio.ensure_future(anext(iterator))
+    await wait_for(lambda: stream.viewer_count == 1)
+    session.emit_video(video_frame(4))
+    session.emit_video(video_frame(5, keyframe=True))
+    session.emit_video(video_frame(6))
+    assert (await asyncio.wait_for(pending, 3)).data[0] == 5
+    assert (await anext(iterator)).data[0] == 6
+    await iterator.aclose()
+    await stream.async_close()

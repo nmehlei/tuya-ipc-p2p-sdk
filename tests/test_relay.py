@@ -10,7 +10,7 @@ from tuya_ipc_p2p_sdk.exceptions import (
 )
 from tuya_ipc_p2p_sdk.transport.kcp_segment import CMD_PUSH, build_segment, parse_segment
 from tuya_ipc_p2p_sdk.transport.relay_connection import RelayConnection
-from tuya_ipc_p2p_sdk.transport.relay_framing import relay_frame
+from tuya_ipc_p2p_sdk.transport.relay_framing import MEDIA_TAG_LENGTH, media_tag, relay_frame
 from tuya_ipc_p2p_sdk.transport.relay_session import RelaySession
 
 
@@ -149,3 +149,73 @@ async def test_the_signaling_tunnel_splits_a_long_message_into_records(relay):
     assert len(records) == 3
     assert [record.sequence for record in records] == [0, 1, 2]
     await session.async_close()
+
+
+def direct_datagram(segment: bytes, key: bytes = MEDIA_KEY) -> bytes:
+    return segment + media_tag(key, segment)
+
+
+async def test_a_handler_installed_before_the_conversation_opens_misses_nothing(relay):
+    session = RelaySession(relay_token(relay.port), signer(), DEVICE_ID, UID, MEDIA_KEY)
+    records: list[bytes] = []
+    session.set_message_handler(1, records.append)
+    await session.async_connect()
+    await asyncio.wait_for(relay.handshaken.wait(), 2)
+
+    relay.send_segment(build_segment(1, CMD_PUSH, 0, 512, 0, 0, 0, b"first-record"))
+    await asyncio.wait_for(session.async_wait_for_video(2), 2)
+    assert records == [b"first-record"]
+
+    later: list[bytes] = []
+    session.set_message_handler(1, later.append)
+    relay.send_segment(build_segment(1, CMD_PUSH, 0, 512, 0, 1, 0, b"second-record"))
+    await asyncio.sleep(0.05)
+    assert later == [b"second-record"]
+    await session.async_close()
+
+
+async def test_a_segment_on_the_direct_path_is_routed_and_answered_there(relay):
+    session = RelaySession(relay_token(relay.port), signer(), DEVICE_ID, UID, MEDIA_KEY)
+    records: list[bytes] = []
+    session.set_message_handler(1, records.append)
+    await session.async_connect()
+    await asyncio.wait_for(relay.handshaken.wait(), 2)
+    await asyncio.sleep(0.05)
+    relayed = len(relay.received)
+
+    replies: list[bytes] = []
+    segment = build_segment(1, CMD_PUSH, 0, 512, 0, 0, 0, b"direct-record")
+    session.input_direct(direct_datagram(segment), replies.append)
+    await asyncio.sleep(0.05)
+
+    assert records == [b"direct-record"]
+    assert session.direct_segment_count == 1
+    assert replies
+    for reply in replies:
+        acknowledgement = reply[:-MEDIA_TAG_LENGTH]
+        assert reply[-MEDIA_TAG_LENGTH:] == media_tag(MEDIA_KEY, acknowledgement)
+        parsed = parse_segment(acknowledgement)
+        assert parsed is not None
+        assert parsed.conversation == 1
+    assert len(relay.received) == relayed
+    await session.async_close()
+
+
+async def test_a_direct_datagram_that_does_not_belong_to_the_session_is_dropped(relay):
+    session = RelaySession(relay_token(relay.port), signer(), DEVICE_ID, UID, MEDIA_KEY)
+    records: list[bytes] = []
+    session.set_message_handler(1, records.append)
+    await session.async_connect()
+    await asyncio.wait_for(relay.handshaken.wait(), 2)
+
+    replies: list[bytes] = []
+    segment = build_segment(1, CMD_PUSH, 0, 512, 0, 0, 0, b"direct-record")
+    session.input_direct(direct_datagram(segment, bytes(16)), replies.append)
+    session.input_direct(b"short", replies.append)
+    assert records == []
+    assert replies == []
+    assert session.direct_segment_count == 0
+
+    await session.async_close()
+    session.input_direct(direct_datagram(segment), replies.append)
+    assert records == []
