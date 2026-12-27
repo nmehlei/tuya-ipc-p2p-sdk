@@ -299,6 +299,7 @@ async def test_device_listing_walks_every_home_and_skips_incomplete_entries(gate
         },
         {"devId": "no-local-key"},
     ]
+    gateway.results["tuya.m.my.shared.device.list"] = []
     devices = await GatewayClient().async_list_devices(ACCOUNT)
     assert [device.device_id for device in devices] == ["exampledevice000000001"]
     assert devices[0].name == "Feeder"
@@ -311,6 +312,7 @@ async def test_discovery_keeps_only_the_devices_that_answer_the_ipc_config(gatew
         {"devId": "camera", "name": "Camera", "localKey": "0123456789abcdef"},
         {"devId": "plug", "name": "Plug", "localKey": "fedcba9876543210"},
     ]
+    gateway.results["tuya.m.my.shared.device.list"] = []
     gateway.results["m.ipc.v4.rtc.config.get"] = RTC_CONFIG
     gateway.errors = {}
 
@@ -347,3 +349,23 @@ async def test_closing_a_client_that_owns_no_session_is_harmless():
     await client.async_close()
     async with GatewayClient() as scoped:
         assert scoped is not None
+
+
+async def test_device_listing_includes_devices_shared_by_another_account(gateway):
+    gateway.results["tuya.m.location.list"] = [{"gid": 1}]
+    gateway.results["tuya.m.my.group.device.list"] = []
+    gateway.results["tuya.m.my.shared.device.list"] = [
+        {"devId": "sharedcamera0000000001", "name": "Shared", "localKey": "0123456789abcdef"},
+    ]
+    devices = await GatewayClient().async_list_devices(ACCOUNT)
+    assert [device.device_id for device in devices] == ["sharedcamera0000000001"]
+
+
+async def test_device_listing_survives_a_refused_shared_list(gateway):
+    gateway.results["tuya.m.location.list"] = [{"gid": 1}]
+    gateway.results["tuya.m.my.group.device.list"] = [
+        {"devId": "owncamera000000000001", "name": "Own", "localKey": "0123456789abcdef"},
+    ]
+    gateway.errors["tuya.m.my.shared.device.list"] = ("API_NOT_EXIST", "no")
+    devices = await GatewayClient().async_list_devices(ACCOUNT)
+    assert [device.device_id for device in devices] == ["owncamera000000000001"]

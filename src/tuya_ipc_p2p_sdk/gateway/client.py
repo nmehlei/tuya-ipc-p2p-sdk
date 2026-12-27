@@ -11,7 +11,7 @@ import aiohttp
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from ..app_profile import SMART_LIFE, AppProfile
-from ..const import DEFAULT_DEVICE_FINGERPRINT, DEFAULT_REGION
+from ..const import DEFAULT_DEVICE_FINGERPRINT, DEFAULT_REGION, LOGGER
 from ..crypto import md5_hex
 from ..exceptions import (
     TuyaIpcP2pAuthenticationError,
@@ -42,6 +42,7 @@ _LOGIN_API = "smartlife.m.user.email.password.login"
 _RTC_CONFIG_API = "m.ipc.v4.rtc.config.get"
 _HOME_LIST_API = "tuya.m.location.list"
 _DEVICE_LIST_API = "tuya.m.my.group.device.list"
+_SHARED_DEVICE_LIST_API = "tuya.m.my.shared.device.list"
 
 
 def _encrypt_password(modulus_decimal: str, exponent: str, password_md5: str) -> str:
@@ -321,21 +322,34 @@ class GatewayClient:
         return StreamConfig.from_json(result, device_id, local_key)
 
     async def async_list_devices(self, session: AccountSession) -> list[TuyaDevice]:
-        """Return every device on the account, across all of its homes."""
+        """
+        Return every device the account can use.
+
+        That is the devices in its own homes plus the ones another account
+        shared with it, which live outside any home.
+        """
         homes = await self._async_call_object_list(_HOME_LIST_API, "2.1", {}, session)
-        devices: list[TuyaDevice] = []
-        seen: set[str] = set()
+        raw_devices: list[JsonObject] = []
         for home in homes:
             group_id = home.get("gid")
             if not isinstance(group_id, int):
                 continue
-            for raw in await self._async_call_object_list(
+            raw_devices += await self._async_call_object_list(
                 _DEVICE_LIST_API, "1.0", {}, session, {"gid": str(group_id)}
-            ):
-                device = _parse_device(raw)
-                if device and device.device_id not in seen:
-                    seen.add(device.device_id)
-                    devices.append(device)
+            )
+        try:
+            raw_devices += await self._async_call_object_list(
+                _SHARED_DEVICE_LIST_API, "1.0", {}, session
+            )
+        except TuyaIpcP2pError as exception:
+            LOGGER.debug("Failed to list shared devices: %s", exception)
+        devices: list[TuyaDevice] = []
+        seen: set[str] = set()
+        for raw in raw_devices:
+            device = _parse_device(raw)
+            if device and device.device_id not in seen:
+                seen.add(device.device_id)
+                devices.append(device)
         return devices
 
     async def async_discover_cameras(self, session: AccountSession) -> list[TuyaDevice]:
