@@ -29,7 +29,14 @@ from .exceptions import (
     TuyaIpcP2pProtocolError,
     TuyaIpcP2pSessionError,
 )
-from .models import AccountSession, MqttIdentity, StreamConfig, TuyaDevice
+from .models import (
+    AccountSession,
+    AudioFrame,
+    MqttIdentity,
+    StreamConfig,
+    TuyaDevice,
+    VideoFrame,
+)
 from .motion_detector import DEFAULT_MOTION_HOLD_SECONDS, DEFAULT_SENSITIVITY, MotionDetector
 
 __all__ = [
@@ -47,6 +54,7 @@ __all__ = [
     "SMART_LIFE",
     "AccountSession",
     "AppProfile",
+    "AudioFrame",
     "CameraStream",
     "MomcozyIpcP2pClient",
     "MotionDetector",
@@ -61,4 +69,5 @@ __all__ = [
     "TuyaIpcP2pGatewayError",
     "TuyaIpcP2pProtocolError",
     "TuyaIpcP2pSessionError",
+    "VideoFrame",
 ]

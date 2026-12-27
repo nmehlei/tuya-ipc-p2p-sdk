@@ -70,3 +70,29 @@ async def test_a_closed_responder_stops_answering():
     responder.datagram_received(binding_request(b"0123456789ab"), ("127.0.0.1", 1))
     responder.error_received(OSError("socket went away"))
     responder.close()
+
+
+async def test_a_datagram_that_is_not_stun_goes_to_the_session_and_can_be_answered():
+    candidates: list[str] = []
+    received: list[bytes] = []
+    responder = IceResponder("password", candidates.append)
+    responder.set_datagram_handler(
+        lambda data, addr: (received.append(data), responder.send(b"answer:" + data, addr))
+    )
+    await responder.async_gather()
+
+    port = candidate_port(candidates[0])
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.settimeout(2)
+    try:
+        probe.sendto(b"kcp-segment-and-tag", ("127.0.0.1", port))
+        response = await asyncio.get_running_loop().run_in_executor(None, probe.recv, 1024)
+    finally:
+        probe.close()
+    assert received == [b"kcp-segment-and-tag"]
+    assert response == b"answer:kcp-segment-and-tag"
+
+    responder.close()
+    responder.send(b"late", ("127.0.0.1", port))
+    responder.datagram_received(b"kcp-segment-and-tag", ("127.0.0.1", port))
+    assert received == [b"kcp-segment-and-tag"]

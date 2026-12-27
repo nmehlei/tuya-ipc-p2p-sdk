@@ -7,6 +7,7 @@ from .kcp_conversation import KcpConversation
 from .kcp_segment import KcpSegment, build_segment, parse_segment
 from .relay_connection import RelayConnection
 from .relay_session import (
+    AUDIO_CONVERSATION,
     CONTROL_CONVERSATION,
     SIGNALING_CONVERSATION,
     VIDEO_CONVERSATION,
@@ -14,6 +15,7 @@ from .relay_session import (
 )
 
 __all__ = [
+    "AUDIO_CONVERSATION",
     "CONTROL_CONVERSATION",
     "SIGNALING_CONVERSATION",
     "VIDEO_CONVERSATION",
